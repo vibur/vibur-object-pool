@@ -1,3 +1,7 @@
+Version 27.0 (12/12/2026)
+=========================
+* Catching-up with Vibur DBCP version 27.0.
+
 Version 26.0 (09/01/2025)
 =========================
 * Migrated the source code base to Java 10.
