@@ -442,17 +442,26 @@ public class ConcurrentPoolTest {
         assertEquals(2, pool.createdTotal());
         assertEquals(1, pool.remainingCreated());
         assertEquals(1, pool.taken());
-        pool.restore(taken);
 
-        // if all available objects are invalid, prepareToTake destroys them all and falls back to create() once
-        invalidObjects.add(o1);
-        invalidObjects.add(o2);
+        // take remaining idle o1 plus 1 newly created object so we hold 3 objects, then restore & invalidate all 3:
+        // prepareToTake caps extra polling to 1 additional object (2 validations total) before falling back to create()
+        var o4 = pool.take(); // o1
+        var o5 = pool.take(); // newly created (createdCount == 4)
+        assertEquals(4, createdCount.get());
+        invalidObjects.add(taken);
+        invalidObjects.add(o4);
+        invalidObjects.add(o5);
+        pool.restore(taken); // o2 (tail)
+        pool.restore(o4);    // middle
+        pool.restore(o5);    // head
+        assertEquals(3, pool.remainingCreated());
+
         var newlyCreated = pool.take();
         assertNotNull(newlyCreated);
-        assertEquals(4, createdCount.get());
-        assertEquals(3, destroyedCount.get());
-        assertEquals(1, pool.createdTotal());
-        assertEquals(0, pool.remainingCreated());
+        assertEquals(5, createdCount.get());
+        assertEquals(3, destroyedCount.get()); // 1 earlier (o3) + 2 capped validations (o5 and o4), leaving o2 untouched
+        assertEquals(2, pool.createdTotal());
+        assertEquals(1, pool.remainingCreated());
         assertEquals(1, pool.taken());
         pool.restore(newlyCreated);
     }

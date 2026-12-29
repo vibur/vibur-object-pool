@@ -322,9 +322,9 @@ public class ConcurrentPool<T> implements PoolService<T> {
     /**
      * Verifies whether the given object is valid and whether it can be given to the calling application.
      * If the object is {@code null}, a new object will be created and returned. If the object
-     * is not {@code null}, it will be validated and if the validation fails, remaining objects in
-     * {@code available} will be polled and validated before falling back to creating a new object;
-     * otherwise a reference to the object itself will be returned. This method <b>never</b>
+     * is not {@code null}, it will be validated and if the validation fails, at most one additional
+     * object in {@code available} will be polled and validated before falling back to creating a new
+     * object; otherwise a reference to the object itself will be returned. This method <b>never</b>
      * returns {@code null}.
      *
      * @param object the object to be validated
@@ -342,7 +342,7 @@ public class ConcurrentPool<T> implements PoolService<T> {
         }
 
         try {
-            for (;;) {
+            for (var extraPolls = 0; ; extraPolls++) {
                 var ready = false;
                 try {
                     ready = poolObjectFactory.readyToTake(object);
@@ -355,8 +355,7 @@ public class ConcurrentPool<T> implements PoolService<T> {
                     return object;
                 }
 
-                object = available.pollFirst();
-                if (object == null) {
+                if (extraPolls >= 1 || (object = available.pollFirst()) == null) {
                     return requireNonNull(poolObjectFactory.create());
                 }
                 createdTotalAdd(-1);
