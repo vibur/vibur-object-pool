@@ -20,6 +20,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.vibur.objectpool.util.ConcurrentLinkedDequeCollection;
 import org.vibur.objectpool.util.ConcurrentLinkedQueueCollection;
+import org.vibur.objectpool.util.TakenListener;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -342,13 +352,219 @@ public class ConcurrentPoolTest {
 
     @Test
     public void testTimeWaited() {
-        pool = new ConcurrentPool<>(new ConcurrentLinkedQueueCollection<>(), new SimpleObjectFactory(), 1, 2, false);
+        pool = new ConcurrentPool<>(new ConcurrentLinkedQueueCollection<>(), new SimpleObjectFactory(), 1, 1, true);
 
-        // takes one object and test
         long[] timeWaited = {-1};
         var obj1 = pool.take(timeWaited);
-
         assertNotNull(obj1);
-        assertTrue(timeWaited[0] >= 0);
+        assertEquals(0L, timeWaited[0]);
+
+        // pool is exhausted; timed tryTake must report positive waited time
+        timeWaited[0] = -1;
+        var obj2 = pool.tryTake(10, TimeUnit.MILLISECONDS, timeWaited);
+        assertNull(obj2);
+        assertTrue(timeWaited[0] > 0L);
+
+        // zero-timeout tryTake when exhausted skips blocking and reports 0L
+        timeWaited[0] = -1;
+        assertNull(pool.tryTake(0, TimeUnit.MILLISECONDS, timeWaited));
+        assertEquals(0L, timeWaited[0]);
+
+        pool.restore(obj1);
+
+        // uncontended tryTake and takeUninterruptibly report 0L
+        timeWaited[0] = -1;
+        obj1 = pool.tryTake(10, TimeUnit.MILLISECONDS, timeWaited);
+        assertNotNull(obj1);
+        assertEquals(0L, timeWaited[0]);
+        pool.restore(obj1);
+
+        // pre-interrupted takeUninterruptibly still acquires fairly and preserves interrupted flag
+        Thread.currentThread().interrupt();
+        try {
+            timeWaited[0] = -1;
+            obj1 = pool.takeUninterruptibly(timeWaited);
+            assertNotNull(obj1);
+            assertTrue(timeWaited[0] >= 0L);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted(); // clear interrupted flag
+        }
+        pool.restore(obj1);
+    }
+
+    @Test
+    public void testPrepareToTakePollsNextAvailableBeforeCreate() {
+        var createdCount = new AtomicInteger(0);
+        var destroyedCount = new AtomicInteger(0);
+        Set<Object> invalidObjects = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        PoolObjectFactory<Object> factory = new PoolObjectFactory<>() {
+            @Override
+            public Object create() {
+                createdCount.incrementAndGet();
+                return new Object();
+            }
+
+            @Override
+            public boolean readyToTake(Object obj) {
+                return !invalidObjects.contains(obj);
+            }
+
+            @Override
+            public boolean readyToRestore(Object obj) {
+                return true;
+            }
+
+            @Override
+            public void destroy(Object obj) {
+                destroyedCount.incrementAndGet();
+            }
+        };
+
+        pool = new ConcurrentPool<>(new ConcurrentLinkedDequeCollection<>(), factory, 3, 5, false);
+        assertEquals(3, createdCount.get());
+
+        // take all 3 initial objects, mark one invalid, restore it last so it sits at head of deque
+        var o1 = pool.take();
+        var o2 = pool.take();
+        var o3 = pool.take();
+        invalidObjects.add(o3);
+        pool.restore(o1);
+        pool.restore(o2);
+        pool.restore(o3);
+
+        // taking 1 object should destroy invalid o3 and return o2 from available without calling create()
+        var taken = pool.take();
+        assertSame(o2, taken);
+        assertEquals(3, createdCount.get());
+        assertEquals(1, destroyedCount.get());
+        assertEquals(2, pool.createdTotal());
+        assertEquals(1, pool.remainingCreated());
+        assertEquals(1, pool.taken());
+        pool.restore(taken);
+
+        // if all available objects are invalid, prepareToTake destroys them all and falls back to create() once
+        invalidObjects.add(o1);
+        invalidObjects.add(o2);
+        var newlyCreated = pool.take();
+        assertNotNull(newlyCreated);
+        assertEquals(4, createdCount.get());
+        assertEquals(3, destroyedCount.get());
+        assertEquals(1, pool.createdTotal());
+        assertEquals(0, pool.remainingCreated());
+        assertEquals(1, pool.taken());
+        pool.restore(newlyCreated);
+    }
+
+    @Test
+    public void testListenerOnRestoreRunsBeforeReadyToRestoreAndOnException() {
+        var listenerRemovedBeforeFactory = new AtomicBoolean(false);
+        var factory = new ExceptionThrowingObjectFactory();
+
+        class TestTakenListener<T> extends TakenListener<T> {
+            TestTakenListener(int cap) {
+                super(cap);
+            }
+
+            T[] snapshot(T[] a) {
+                return getTaken(a);
+            }
+        }
+
+        final TestTakenListener<Object> listener = new TestTakenListener<>(5);
+        PoolObjectFactory<Object> checkingFactory = new PoolObjectFactory<>() {
+            @Override
+            public Object create() {
+                return factory.create();
+            }
+
+            @Override
+            public boolean readyToTake(Object obj) {
+                return factory.readyToTake(obj);
+            }
+
+            @Override
+            public boolean readyToRestore(Object obj) {
+                listenerRemovedBeforeFactory.set(listener.snapshot(new Object[0]).length == 0);
+                return factory.readyToRestore(obj);
+            }
+
+            @Override
+            public void destroy(Object obj) {
+                factory.destroy(obj);
+            }
+        };
+
+        pool = new ConcurrentPool<>(new ConcurrentLinkedDequeCollection<>(), checkingFactory, 1, 5, false, listener);
+
+        var obj = pool.take();
+        assertEquals(1, listener.snapshot(new Object[0]).length);
+
+        factory.throwInReadyToRestore = true;
+        assertThrows(RuntimeException.class, () -> pool.restore(obj));
+        assertTrue(listenerRemovedBeforeFactory.get());
+        assertEquals(0, listener.snapshot(new Object[0]).length);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testTakenListenerIdentitySemanticsWithEqualAndMutatedObjects() {
+        class ExposedTakenListener<T> extends TakenListener<T> {
+            ExposedTakenListener(int initialCapacity) {
+                super(initialCapacity);
+            }
+
+            T[] snapshot(T[] a) {
+                return getTaken(a);
+            }
+        }
+
+        var listener = new ExposedTakenListener<List<String>>(2);
+        PoolService<List<String>> listPool = new ConcurrentPool<>(
+                new ConcurrentLinkedDequeCollection<>(),
+                new PoolObjectFactory<>() {
+                    @Override
+                    public List<String> create() {
+                        return new ArrayList<>();
+                    }
+
+                    @Override
+                    public boolean readyToTake(List<String> obj) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean readyToRestore(List<String> obj) {
+                        obj.clear();
+                        return true;
+                    }
+
+                    @Override
+                    public void destroy(List<String> obj) {
+                    }
+                },
+                2, 2, false, listener);
+
+        try {
+            var list1 = listPool.take();
+            var list2 = listPool.take();
+            // list1 and list2 are distinct instances that are .equals() == true
+            assertEquals(list1, list2);
+            assertEquals(2, listener.snapshot(new List[0]).length);
+
+            // mutate list1 while taken (changes list1.hashCode()) and restore it
+            list1.add("mutated");
+            listPool.restore(list1);
+
+            var remaining = listener.snapshot(new List[0]);
+            assertEquals(1, remaining.length);
+            assertSame(list2, remaining[0]);
+
+            listPool.restore(list2);
+            assertEquals(0, listener.snapshot(new List[0]).length);
+        } finally {
+            listPool.terminate();
+        }
     }
 }

@@ -19,10 +19,10 @@ package org.vibur.objectpool;
 import org.vibur.objectpool.util.ConcurrentCollection;
 import org.vibur.objectpool.util.Listener;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.Objects.requireNonNull;
 import static org.vibur.objectpool.util.ArgumentValidation.forbidIllegalArgument;
@@ -58,6 +58,19 @@ public class ConcurrentPool<T> implements PoolService<T> {
     private static final int RESERVED = 4096;
     private static final int MAX_ALLOWED_SIZE = Integer.MAX_VALUE - RESERVED;
 
+    private static final VarHandle CREATED_TOTAL;
+    private static final VarHandle TERMINATED;
+
+    static {
+        try {
+            var lookup = MethodHandles.lookup();
+            CREATED_TOTAL = lookup.findVarHandle(ConcurrentPool.class, "createdTotal", int.class);
+            TERMINATED = lookup.findVarHandle(ConcurrentPool.class, "terminated", boolean.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     private final ConcurrentCollection<T> available;
     private final Semaphore takeSemaphore;
 
@@ -66,9 +79,10 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
     private final int initialSize;
     private final int maxSize;
-    private final AtomicInteger createdTotal;
+    private final boolean fair;
 
-    private final AtomicBoolean terminated = new AtomicBoolean(false);
+    private volatile int createdTotal;
+    private volatile boolean terminated = false;
 
     /**
      * Creates a new {@code ConcurrentPool} with the given {@link PoolObjectFactory}, initial and max sizes,
@@ -126,24 +140,28 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
         this.initialSize = initialSize;
         this.maxSize = maxSize;
+        this.fair = fair;
         this.takeSemaphore = new Semaphore(maxSize, fair);
 
-        this.createdTotal = new AtomicInteger(availableSize);
-        if (availableSize == 0) {
+        this.createdTotal = availableSize;
+        if (availableSize == 0 && initialSize > 0) {
             addInitialObjects();
         }
     }
 
     private void addInitialObjects() {
+        var created = 0;
         try {
             for (var i = 0; i < initialSize; i++) {
                 available.offerLast(requireNonNull(poolObjectFactory.create()));
-                createdTotal.incrementAndGet();
+                created++;
             }
         } catch (Throwable t) { // equivalent to catching "RuntimeException | Error", however, better for Kotlin interoperability
+            createdTotal = created;
             drainCreated();
             throw t;
         }
+        createdTotal = created;
     }
 
     @Override
@@ -160,6 +178,11 @@ public class ConcurrentPool<T> implements PoolService<T> {
     @Override
     public T take(long[] waitedNanos) {
         try {
+            waitedNanos[0] = 0L;
+            if (takeSemaphore.tryAcquire(0L, TimeUnit.NANOSECONDS)) {
+                return takeObject();
+            }
+
             var startTime = System.nanoTime();
             try {
                 takeSemaphore.acquire();
@@ -182,6 +205,11 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
     @Override
     public T takeUninterruptibly(long[] waitedNanos) {
+        waitedNanos[0] = 0L;
+        if (tryAcquireImmediateUninterruptibly()) {
+            return takeObject();
+        }
+
         var startTime = System.nanoTime();
         try {
             takeSemaphore.acquireUninterruptibly();
@@ -190,6 +218,18 @@ public class ConcurrentPool<T> implements PoolService<T> {
         }
 
         return takeObject();
+    }
+
+    private boolean tryAcquireImmediateUninterruptibly() {
+        if (!fair) {
+            return takeSemaphore.tryAcquire();
+        }
+        try {
+            return takeSemaphore.tryAcquire(0L, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     @Override
@@ -207,7 +247,16 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
     @Override
     public T tryTake(long timeout, TimeUnit unit, long[] waitedNanos) {
+        requireNonNull(unit);
         try {
+            waitedNanos[0] = 0L;
+            if (takeSemaphore.tryAcquire(0L, TimeUnit.NANOSECONDS)) {
+                return takeObject();
+            }
+            if (timeout <= 0L) {
+                return null;
+            }
+
             var startTime = System.nanoTime();
             try {
                 if (!takeSemaphore.tryAcquire(timeout, unit)) {
@@ -254,18 +303,18 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
     @Override
     public void restore(T object, boolean valid) {
-        var ready = readyToRestore(requireNonNull(object), valid);
-
+        requireNonNull(object);
         if (listener != null) {
             listener.onRestore(object, valid);
         }
 
+        var ready = readyToRestore(object, valid);
         if (ready) {
             available.offerFirst(object);
         }
         takeSemaphore.release();
 
-        if (isTerminated() && valid) {
+        if (valid && isTerminated()) {
             terminate();
         }
     }
@@ -273,20 +322,27 @@ public class ConcurrentPool<T> implements PoolService<T> {
     /**
      * Verifies whether the given object is valid and whether it can be given to the calling application.
      * If the object is {@code null}, a new object will be created and returned. If the object
-     * is not {@code null}, it will be validated and if the validation fails, a new object will be created
-     * and returned; otherwise a reference to the object itself will be returned. This method <b>never</b>
+     * is not {@code null}, it will be validated and if the validation fails, remaining objects in
+     * {@code available} will be polled and validated before falling back to creating a new object;
+     * otherwise a reference to the object itself will be returned. This method <b>never</b>
      * returns {@code null}.
      *
      * @param object the object to be validated
      * @return see above
      */
     private T prepareToTake(T object) {
-        try {
-            if (object == null) {
-                createdTotal.incrementAndGet();
-                object = requireNonNull(poolObjectFactory.create());
+        if (object == null) {
+            createdTotalAdd(1);
+            try {
+                return requireNonNull(poolObjectFactory.create());
+            } catch (Throwable t) { // equivalent to catching "RuntimeException | Error", however, better for Kotlin interoperability
+                recoverInnerState();
+                throw t;
             }
-            else {
+        }
+
+        try {
+            for (;;) {
                 var ready = false;
                 try {
                     ready = poolObjectFactory.readyToTake(object);
@@ -295,12 +351,16 @@ public class ConcurrentPool<T> implements PoolService<T> {
                         poolObjectFactory.destroy(object);
                     }
                 }
-                if (!ready) {
-                    object = requireNonNull(poolObjectFactory.create());
+                if (ready) {
+                    return object;
                 }
-            }
 
-            return object;
+                object = available.pollFirst();
+                if (object == null) {
+                    return requireNonNull(poolObjectFactory.create());
+                }
+                createdTotalAdd(-1);
+            }
         } catch (Throwable t) { // equivalent to catching "RuntimeException | Error", however, better for Kotlin interoperability
             recoverInnerState();
             throw t;
@@ -327,7 +387,7 @@ public class ConcurrentPool<T> implements PoolService<T> {
                 }
             }
             if (!ready) {
-                createdTotal.decrementAndGet();
+                createdTotalAdd(-1);
             }
 
             return ready;
@@ -338,7 +398,7 @@ public class ConcurrentPool<T> implements PoolService<T> {
     }
 
     private void recoverInnerState() {
-        createdTotal.decrementAndGet();
+        createdTotalAdd(-1);
         takeSemaphore.release();
     }
 
@@ -375,7 +435,7 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
     @Override
     public int createdTotal() {
-        return createdTotal.get();
+        return createdTotal;
     }
 
     @Override
@@ -420,14 +480,20 @@ public class ConcurrentPool<T> implements PoolService<T> {
     }
 
     private boolean reduceByOne(boolean ignoreInitialSize) {
-        var newTotal = createdTotal.decrementAndGet();
-        if (!ignoreInitialSize && newTotal < initialSize) {
-            createdTotal.incrementAndGet();
-            return false;
+        var minSize = ignoreInitialSize ? 0 : initialSize;
+        for (;;) {
+            var current = createdTotal;
+            if (current <= minSize) {
+                return false;
+            }
+            if (createdTotalCompareAndSet(current, current - 1)) {
+                break;
+            }
         }
+
         var object = available.pollLast();
         if (object == null) {
-            createdTotal.incrementAndGet();
+            createdTotalAdd(1);
             return false;
         }
         poolObjectFactory.destroy(object);
@@ -437,7 +503,7 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
     @Override
     public void terminate() {
-        var wasTerminated = terminated.getAndSet(true);
+        var wasTerminated = terminatedGetAndSet(true);
 
         drainCreated();
 
@@ -453,12 +519,24 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
     @Override
     public boolean isTerminated() {
-        return terminated.get();
+        return terminated;
     }
 
 
     @Override
     public boolean isFair() {
-        return takeSemaphore.isFair();
+        return fair;
+    }
+
+    private void createdTotalAdd(int delta) {
+        CREATED_TOTAL.getAndAdd(this, delta);
+    }
+
+    private boolean createdTotalCompareAndSet(int expected, int newValue) {
+        return CREATED_TOTAL.compareAndSet(this, expected, newValue);
+    }
+
+    private boolean terminatedGetAndSet(boolean newValue) {
+        return (boolean) TERMINATED.getAndSet(this, newValue);
     }
 }

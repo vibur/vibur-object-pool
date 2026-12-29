@@ -16,9 +16,11 @@
 
 package org.vibur.objectpool.util;
 
-import java.util.Collections;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+
+import static java.util.Objects.requireNonNull;
+import static org.vibur.objectpool.util.ArgumentValidation.forbidIllegalArgument;
 
 /**
  * An instance of this class can be supplied to the pool at its creation time, and its methods will be called
@@ -29,27 +31,53 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class TakenListener<T> implements Listener<T> {
 
-    private final Set<T> taken;
+    private static final int DEFAULT_INITIAL_CAPACITY = 16;
+
+    private final ConcurrentMap<IdentityKey<T>, T> taken;
 
     public TakenListener() {
-        taken = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        this(DEFAULT_INITIAL_CAPACITY);
     }
 
     public TakenListener(int initialCapacity) {
-        taken = Collections.newSetFromMap(new ConcurrentHashMap<>(initialCapacity));
+        forbidIllegalArgument(initialCapacity < 0, "initialCapacity");
+        var mapCapacity = initialCapacity >= (Integer.MAX_VALUE >>> 1)
+                ? Integer.MAX_VALUE
+                : (int) (initialCapacity / 0.75f) + 1;
+        taken = new ConcurrentHashMap<>(mapCapacity);
     }
 
     @Override
     public void onTake(T object) {
-        taken.add(object);
+        requireNonNull(object);
+        taken.put(new IdentityKey<>(object), object);
     }
 
     @Override
     public void onRestore(T object, boolean valid) {
-        taken.remove(object);
+        requireNonNull(object);
+        taken.remove(new IdentityKey<>(object));
     }
 
     protected T[] getTaken(T[] a) {
-        return taken.toArray(a);
+        return taken.values().toArray(a);
+    }
+
+    private static final class IdentityKey<T> {
+        private final T ref;
+
+        IdentityKey(T ref) {
+            this.ref = ref;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof IdentityKey<?> && ref == ((IdentityKey<?>) o).ref);
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(ref);
+        }
     }
 }
