@@ -57,6 +57,7 @@ public class ConcurrentPool<T> implements PoolService<T> {
 
     private static final int RESERVED = 4096;
     private static final int MAX_ALLOWED_SIZE = Integer.MAX_VALUE - RESERVED;
+    private static final int MAX_EXTRA_TAKE_POLLS = 1;
 
     private static final VarHandle CREATED_TOTAL;
     private static final VarHandle TERMINATED;
@@ -322,10 +323,10 @@ public class ConcurrentPool<T> implements PoolService<T> {
     /**
      * Verifies whether the given object is valid and whether it can be given to the calling application.
      * If the object is {@code null}, a new object will be created and returned. If the object
-     * is not {@code null}, it will be validated and if the validation fails, at most one additional
-     * object in {@code available} will be polled and validated before falling back to creating a new
-     * object; otherwise a reference to the object itself will be returned. This method <b>never</b>
-     * returns {@code null}.
+     * is not {@code null}, it will be validated and if the validation fails, at most
+     * {@link #MAX_EXTRA_TAKE_POLLS} additional object(s) in {@code available} will be polled and
+     * validated before falling back to creating a new object; otherwise a reference to the object
+     * itself will be returned. This method <b>never</b> returns {@code null}.
      *
      * @param object the object to be validated
      * @return see above
@@ -342,7 +343,15 @@ public class ConcurrentPool<T> implements PoolService<T> {
         }
 
         try {
-            for (var extraPolls = 0; ; extraPolls++) {
+            for (var extraPolls = 0; extraPolls <= MAX_EXTRA_TAKE_POLLS; extraPolls++) {
+                if (extraPolls > 0) {
+                    object = available.pollFirst();
+                    if (object == null) {
+                        break;
+                    }
+                    createdTotalAdd(-1);
+                }
+
                 var ready = false;
                 try {
                     ready = poolObjectFactory.readyToTake(object);
@@ -354,12 +363,8 @@ public class ConcurrentPool<T> implements PoolService<T> {
                 if (ready) {
                     return object;
                 }
-
-                if (extraPolls >= 1 || (object = available.pollFirst()) == null) {
-                    return requireNonNull(poolObjectFactory.create());
-                }
-                createdTotalAdd(-1);
             }
+            return requireNonNull(poolObjectFactory.create());
         } catch (Throwable t) { // equivalent to catching "RuntimeException | Error", however, better for Kotlin interoperability
             recoverInnerState();
             throw t;

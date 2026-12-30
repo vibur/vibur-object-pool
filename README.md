@@ -1,7 +1,7 @@
 <img style="float:left" src="http://www.vibur.org/img/vibur-130x130.png" alt="Vibur logo">
 
-Vibur Object Pool is a general-purpose concurrent Java object pool that is built entirely using standard 
-Java concurrency utilities, does not use any synchronized blocks or methods, and does not have any 
+Vibur Object Pool is a general-purpose concurrent Java object pool that is built entirely using standard
+Java concurrency utilities, does not use any synchronized blocks or methods, and has no required
 external dependencies. Vibur Object Pool has been around for more than 10 years now.
 
 The project [home page](http://www.vibur.org/vibur-object-pool/) contains details of its inner workings,
@@ -16,7 +16,7 @@ The project maven coordinates are:
 <dependency>
   <groupId>org.vibur</groupId>
   <artifactId>vibur-object-pool</artifactId>
-  <version>27.0</version>
+  <version>28.0</version>
 </dependency>   
 ```
 

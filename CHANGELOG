@@ -1,3 +1,17 @@
+Version 28.0 (30/12/2026)
+=========================
+* Performance and concurrency improvements in ConcurrentPool:
+  a) added fast-path immediate permit checks in the waitedNanos take(), takeUninterruptibly(), and tryTake()
+     methods to avoid System.nanoTime() calls on uncontended takes;
+  b) replaced AtomicInteger and AtomicBoolean wrappers with VarHandle-backed primitive fields, and replaced the
+     optimistic decrement/rollback in reduceByOne() with a CAS loop;
+  c) on validation failure in prepareToTake(), poll at most one additional available object before falling back
+     to creating a new object;
+  d) invoked listener.onRestore(..) before readyToRestore(..) so taken tracking is cleared even if readyToRestore(..)
+     throws an exception.
+* Updated TakenListener to track taken objects by reference identity and sized its backing ConcurrentHashMap to
+  avoid resizing up to initialCapacity.
+
 Version 27.0 (12/12/2026)
 =========================
 * Catching-up with Vibur DBCP version 27.0.
